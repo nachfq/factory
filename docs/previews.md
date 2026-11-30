@@ -17,9 +17,11 @@ agent-env open NAME
 The base-image recipe includes the same installation for container users.
 Existing environments can install it from an updated Factory checkout with
 `./setup-agent.sh install-previews`. Preserve unrelated checkout changes when
-updating. The command downloads a checksum-pinned transport, links the small
-`factory.previews` Herdr plugin and `factory-preview`, and installs the
-`browser-preview` skill. It does not edit Herdr's config, keys or tab bar.
+updating. The command links the Factory-owned `factory.previews` Herdr plugin and
+`factory-preview`, and installs the `browser-preview` skill. The transport uses
+Python standard-library code and the system OpenSSH client; it downloads no
+backend executable or Python dependencies. On the graphical laptop it also
+enables `factory-previews.service` for the graphical login session. It does not edit Herdr's config, keys or tab bar.
 
 `config/agent-previews.md` is inserted as a managed block into each harness's
 active global instructions, honoring `CODEX_HOME` and `PI_CODING_AGENT_DIR`.
@@ -56,33 +58,81 @@ the container. No preview port is bound to the LAN or published to the internet.
 
 ## Transport and lifecycle
 
-The SSH transport is the unmodified MIT-licensed
-[herdr-forward](https://github.com/zzjcool/herdr-forward) v0.4.0 binary. Its
-release archive SHA-256 values and source are pinned in
-`plugins/previews/backend.json`; the installer verifies the archive before
-extracting its executable. Factory supplies its own minimal manifest and
-adapter instead of upstream's automatic keybinding/tab-bar installers.
+The transport is Factory-owned Python in `plugins/previews/transport.py`.
+Each selected environment has one reconnecting SSH connection. The remote helper
+publishes explicit desired ports over bounded JSON messages; the laptop creates
+OpenSSH forwards bound to `127.0.0.1`, targeting the container's `localhost`.
+The HTTP readiness check uses `localhost` too, so servers listening on either
+IPv4 (`127.0.0.1`) or IPv6 (`::1`) work with their default loopback binding.
+Each new forwarded connection resolves the destination again, so restarting a
+dev server does not require recreating its preview mapping.
+Busy laptop ports receive another free port. OpenSSH uses the saved alias/key/jump
+host, checks known host keys strictly, and disables agent forwarding, X11
+forwarding and local commands. There is no HTTP proxy or public tunnel.
 
-The binary is cached under `~/.local/share/factory/preview-backend/VERSION/`.
-Runtime mappings and client connections are private, per-user Herdr plugin state.
-`agent-env open/new` derives the selected target from Herdr's saved profile and
-starts one SSH transport for it. The plugin's one-shot startup hook restores
-previously selected, still-enabled connections after a Herdr server restart.
-The transport reconnects after an SSH interruption and exits when its owning
-Herdr server stops. There is no port-scanning process inside the container.
+Messages are limited to 16 KiB, state/command output to 64 KiB, mappings to 32 per
+connection, and browser launches to five per ten seconds. Only canonical
+loopback HTTP(S) URLs on nonprivileged ports are accepted. Browser dispatch must
+match an active mapping and preserves its path, query and fragment. Arguments
+are passed without a local shell; the fixed remote command is shell-quoted.
 
-Factory serializes preview registration in each container. A busy laptop port
-causes a bounded retry with a different port; the helper waits for the client
-acknowledgement before reporting success. SSH and backend records handle their
-own connection locks; Factory's activation ledger is written atomically.
+Private state lives under the Herdr plugin's `native-v1/` directory (0700,
+atomic 0600 files). Session heartbeats prevent stale files from reporting ready
+previews; a successful registration requires an acknowledged mapping. Process
+start identities protect shutdown from PID reuse. SSH subprocesses and their
+own process groups are cleaned up on exit. Logs are bounded and omit URL bodies
+and credentials.
+
+`agent-env open/new` synchronizes only the Factory-owned preview scripts and
+manifest to the existing target plugin, then starts its connection. The laptop's
+`factory-previews.service` restores selected, enabled connections after graphical
+login and supervises them. It is independent of Herdr client detach/reattach and
+server restarts. The native protocol reconnects after interrupted SSH sessions.
+The Herdr startup hook is an additional idempotent restore path.
+
+Useful diagnostics on the laptop or inside the container:
+
+```bash
+factory-preview --status
+```
+
+On the laptop:
+
+```bash
+systemctl --user status factory-previews.service
+journalctl --user -u factory-previews.service
+```
+
+`factory-preview --detach MACHINE_ID` removes a selected preview connection;
+`agent-env open NAME` attaches it again. `agent-env remove` detaches before
+removing the container. Stopping `factory-previews.service` closes native
+connections while preserving their selections for the next start.
+
+The installer migrates registered remote ports and removes the previous
+third-party backend, its owned processes, sockets and executable cache. The
+native transport has no compatibility dependency on that backend.
 
 ## Validation
 
-Unit tests cover URL boundaries, missing clients and preservation/idempotency
-of global instructions. The live check used two disposable Incus environments
-serving the same remote port, verified the correct HTML and relative CSS through
-both mappings, and exercised a real Vite dev server plus its HMR WebSocket over
-the remapped port. Browser dispatch was captured with a test opener without
-changing the desktop's default browser.
-Concurrent registrations, reconnecting an existing mapping and removing it were
-also checked against the disposable environments.
+Unit tests cover IPv4-only and IPv6-only HTTP readiness, URL and port boundaries, oversized and flooded messages, bounded
+command input/output, literal browser arguments, busy-port remapping, process
+identity checks, idempotent startup, private state permissions, registration
+acknowledgements and preservation of global instructions. Tests never download a
+backend executable.
+
+The live native transport check used an isolated client and an ephemeral HTTP
+server in a real Incus environment. A deliberately occupied laptop port forced
+remapping. HTML, relative CSS, a backend API and a WebSocket upgrade/frame all
+crossed the real SSH tunnel. The remote link-handler command reached a test
+opener on the laptop with the mapped path/query/fragment intact. Killing only
+the test SSH connection verified automatic reconnection, and removing the test
+preview canceled its mapping. The fixture and test client were removed afterward.
+The pre-existing port-8017 preview was also checked against its container: HTTP
+200 and matching response content after migration.
+
+The dual-stack transport was also checked in an Incus container with a Vite
+project's unmodified `npm run dev` command. Vite listened only on `[::1]:5173`; HTML,
+relative scripts and the HMR WebSocket reached the laptop through SSH. Restarting
+Vite preserved the same URL and client connection without re-registering the
+preview. An existing IPv4-only server remained reachable through the same
+transport, with matching response content.
