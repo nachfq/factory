@@ -98,8 +98,8 @@ def validate_url(url):
 def probe(url):
     parsed = validate_url(url)
     cls = http.client.HTTPSConnection if parsed.scheme == 'https' else http.client.HTTPConnection
-    # No proxy environment variables, redirects or remote URL resolution.
-    connection = cls('127.0.0.1', parsed.port, timeout=5)
+    # Resolve loopback across IPv4/IPv6; no proxy variables or redirects.
+    connection = cls('localhost', parsed.port, timeout=5)
     try:
         connection.request('GET', urlunsplit(('', '', parsed.path or '/', parsed.query, '')))
         response = connection.getresponse()
@@ -403,7 +403,7 @@ def ssh_options(control):
 
 def mux(control, action, local, remote):
     result = subprocess.run(['ssh', '-F', '/dev/null', '-S', control, '-O', action,
-                             '-L', f'127.0.0.1:{local}:127.0.0.1:{remote}', '--', 'preview'],
+                             '-L', f'127.0.0.1:{local}:localhost:{remote}', '--', 'preview'],
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
     return result.returncode == 0
 

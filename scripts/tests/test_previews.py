@@ -1,11 +1,14 @@
 """Preview protocol, SSH boundaries, lifecycle and instruction preservation."""
 import importlib.util
+import errno
+import http.server
 import json
 import os
 from pathlib import Path
 import socket
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -49,6 +52,51 @@ class PreviewTest(unittest.TestCase):
         with patch.object(t, 'probe'), self.assertRaisesRegex(RuntimeError, 'No preview client'):
             t.register('http://localhost:5173/')
         self.assertFalse((t.native_dir() / 'ports.json').exists())
+
+    def probe_loopback_server(self, address, family):
+        requests = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(200)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            address_family = family
+
+            def server_bind(self):
+                if family == socket.AF_INET6:
+                    self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                super().server_bind()
+
+        try:
+            server = Server((address, 0), Handler)
+        except OSError as error:
+            if family == socket.AF_INET6 and error.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+                self.skipTest('IPv6 loopback is unavailable')
+            raise
+        thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+        thread.start()
+        try:
+            for host in ('localhost', '127.0.0.1'):
+                t.probe(f'http://{host}:{server.server_port}/health?query=1#fragment')
+            self.assertEqual(requests, ['/health?query=1', '/health?query=1'])
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+            server.server_close()
+
+    def test_probe_reaches_ipv4_only_loopback_server(self):
+        self.probe_loopback_server('127.0.0.1', socket.AF_INET)
+
+    @unittest.skipUnless(socket.has_ipv6, 'IPv6 is unavailable')
+    def test_probe_reaches_ipv6_only_loopback_server(self):
+        self.probe_loopback_server('::1', socket.AF_INET6)
 
     def test_registration_waits_for_ack(self):
         with (patch.object(t, 'probe'), patch.object(t, 'sessions', return_value=[{}]),
@@ -129,7 +177,7 @@ class PreviewTest(unittest.TestCase):
         with patch.object(t.subprocess, 'run') as run:
             run.return_value.returncode = 0
             t.mux('/tmp/control', 'forward', 8000, 8001)
-        self.assertIn('127.0.0.1:8000:127.0.0.1:8001', run.call_args.args[0])
+        self.assertIn('127.0.0.1:8000:localhost:8001', run.call_args.args[0])
 
     def test_stale_pid_cannot_kill_an_unrelated_process(self):
         machine = 'a'*32

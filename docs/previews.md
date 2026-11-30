@@ -61,7 +61,11 @@ the container. No preview port is bound to the LAN or published to the internet.
 The transport is Factory-owned Python in `plugins/previews/transport.py`.
 Each selected environment has one reconnecting SSH connection. The remote helper
 publishes explicit desired ports over bounded JSON messages; the laptop creates
-OpenSSH forwards bound to `127.0.0.1`, targeting the container's `127.0.0.1`.
+OpenSSH forwards bound to `127.0.0.1`, targeting the container's `localhost`.
+The HTTP readiness check uses `localhost` too, so servers listening on either
+IPv4 (`127.0.0.1`) or IPv6 (`::1`) work with their default loopback binding.
+Each new forwarded connection resolves the destination again, so restarting a
+dev server does not require recreating its preview mapping.
 Busy laptop ports receive another free port. OpenSSH uses the saved alias/key/jump
 host, checks known host keys strictly, and disables agent forwarding, X11
 forwarding and local commands. There is no HTTP proxy or public tunnel.
@@ -110,7 +114,7 @@ native transport has no compatibility dependency on that backend.
 
 ## Validation
 
-Unit tests cover URL and port boundaries, oversized and flooded messages, bounded
+Unit tests cover IPv4-only and IPv6-only HTTP readiness, URL and port boundaries, oversized and flooded messages, bounded
 command input/output, literal browser arguments, busy-port remapping, process
 identity checks, idempotent startup, private state permissions, registration
 acknowledgements and preservation of global instructions. Tests never download a
@@ -125,3 +129,10 @@ the test SSH connection verified automatic reconnection, and removing the test
 preview canceled its mapping. The fixture and test client were removed afterward.
 The pre-existing port-8017 preview was also checked against its container: HTTP
 200 and matching response content after migration.
+
+The dual-stack transport was also checked in an Incus container with a Vite
+project's unmodified `npm run dev` command. Vite listened only on `[::1]:5173`; HTML,
+relative scripts and the HMR WebSocket reached the laptop through SSH. Restarting
+Vite preserved the same URL and client connection without re-registering the
+preview. An existing IPv4-only server remained reachable through the same
+transport, with matching response content.
