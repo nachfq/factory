@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Install Factory's preview integration without changing Herdr configuration."""
 
-import hashlib
 import json
 import os
-import platform
 import shutil
 import subprocess
-import tarfile
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -86,34 +84,9 @@ def install():
     for label, path in guidance_targets():
         old = path.read_text() if path.exists() else ""
         guidance.append((label, path, old, guidance_content(old, body)))
-    pin = json.loads((PLUGIN / "backend.json").read_text())
-    if platform.system() != "Linux" or platform.machine() not in pin["platforms"]:
-        raise RuntimeError("Previews currently support Linux x86_64 and aarch64")
-    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
-    destination = data / "factory/preview-backend" / pin["version"] / "forward"
-    if not destination.exists():
-        asset = pin["platforms"][platform.machine()]
-        url = f"{pin['repository']}/releases/download/v{pin['version']}/herdr-forward_{pin['version']}_{asset['asset']}.tar.gz"
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
-            archive = Path(directory) / "backend.tar.gz"
-            subprocess.run(
-                ["curl", "-fsSL", "--retry", "3", url, "-o", str(archive)], check=True
-            )
-            if hashlib.sha256(archive.read_bytes()).hexdigest() != asset["sha256"]:
-                raise RuntimeError("Preview backend checksum mismatch")
-            with tarfile.open(archive, "r:gz") as bundle:
-                member = next(
-                    m for m in bundle if m.isfile() and Path(m.name).name == "forward"
-                )
-                with (
-                    bundle.extractfile(member) as source,
-                    (Path(directory) / "forward").open("wb") as target,
-                ):
-                    shutil.copyfileobj(source, target)
-            staged = Path(directory) / "forward"
-            staged.chmod(0o755)
-            os.replace(staged, destination)
+    sys.path.insert(0, str(PLUGIN))
+    from deployment import retire_legacy
+    retire_legacy()
     for target, source in links.items():
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.is_symlink() and target.resolve() == source.resolve():
@@ -135,7 +108,28 @@ def install():
     state.mkdir(parents=True, exist_ok=True)
     ledger.write_text(json.dumps({str(k): str(v) for k, v in links.items()}) + "\n")
     subprocess.run(["herdr", "plugin", "link", str(PLUGIN)], check=True)
-    print("Installed Factory previews")
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        install_service()
+    print("Installed Factory previews (Python + OpenSSH; no external backend)")
+
+
+def install_service():
+    directory = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "factory-previews.service"
+    content = ("# Managed by Factory install-previews\n[Unit]\n"
+               "Description=Factory private SSH previews\nAfter=graphical-session.target network.target\nPartOf=graphical-session.target\n\n[Service]\n"
+               "Type=simple\nExecStart=python3 " + str(PLUGIN / "preview.py") + " --watch\n"
+               "Restart=on-failure\nRestartSec=5\nTimeoutStopSec=20\n"
+               "NoNewPrivileges=true\nUMask=0077\n\n[Install]\nWantedBy=graphical-session.target\n")
+    if path.exists() and "# Managed by Factory install-previews" not in path.read_text():
+        raise RuntimeError("Existing unrelated systemd service: " + str(path))
+    path.write_text(content)
+    old_link = directory / "default.target.wants/factory-previews.service"
+    if old_link.is_symlink() and old_link.resolve() == path.resolve():
+        old_link.unlink()
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "--user", "enable", "--now", "factory-previews.service"], check=True)
 
 
 if __name__ == "__main__":
